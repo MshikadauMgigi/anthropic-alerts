@@ -6,8 +6,8 @@ name: Anthropic alerts
 
 on:
   schedule:
-    # Hourly keeps a private repo inside the free Actions minutes.
-    - cron: "7 * * * *"
+    # Twice an hour. Off the full hour, when GitHub is busiest.
+    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:
