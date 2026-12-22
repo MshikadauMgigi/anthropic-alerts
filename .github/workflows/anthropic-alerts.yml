@@ -1,0 +1,129 @@
+name: Anthropic alerts
+
+# Watches every public repo in github.com/anthropics. When a new repo appears or
+# new commits land on a default branch, it opens an issue here that mentions you,
+# which the GitHub app sends to your phone as a push notification.
+
+on:
+  schedule:
+    # Hourly keeps a private repo inside the free Actions minutes.
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: anthropic-alerts
+
+env:
+  ORG: anthropics
+  # Too noisy? List repos to skip, separated by spaces, e.g. "claude-code courses"
+  IGNORE: ""
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check for updates
+        env:
+          TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > "$RUNNER_TEMP/check.mjs" <<'SCRIPT'
+          const { TOKEN, OWNER, REPO, ORG, IGNORE = "" } = process.env;
+          const API = process.env.GITHUB_API_URL;
+          const GRAPHQL = process.env.GITHUB_GRAPHQL_URL;
+          const STATE = `${API}/repos/${REPO}/contents/state.json`;
+          const headers = {
+            Authorization: `Bearer ${TOKEN}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "anthropic-alerts",
+          };
+
+          async function call(url, method = "GET", body) {
+            const r = await fetch(url, { method, headers, body: body && JSON.stringify(body) });
+            if (r.status === 404 && method === "GET") return null;
+            if (!r.ok) throw new Error(`${method} ${url}: ${r.status} ${await r.text()}`);
+            return r.json();
+          }
+
+          const QUERY = `query($org: String!, $after: String) {
+            organization(login: $org) {
+              repositories(first: 50, after: $after, privacy: PUBLIC) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  name url description
+                  defaultBranchRef { target { ... on Commit {
+                    oid history(first: 20) { nodes { oid messageHeadline } }
+                  } } }
+                }
+              }
+            }
+          }`;
+
+          const repos = [];
+          let after = null;
+          do {
+            const r = await call(GRAPHQL, "POST", { query: QUERY, variables: { org: ORG, after } });
+            if (r.errors || !r.data?.organization) throw new Error(JSON.stringify(r));
+            const page = r.data.organization.repositories;
+            repos.push(...page.nodes.filter(Boolean));
+            after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+          } while (after);
+
+          const saved = await call(STATE);
+          const old = saved ? JSON.parse(Buffer.from(saved.content, "base64").toString()) : null;
+          const next = { ...old };
+          const skip = new Set(IGNORE.split(/\s+/).filter(Boolean));
+
+          // Code formatting stops text from other repos mentioning people or linking issues.
+          const safe = (s) => "`" + String(s || "").replace(/[`\r\n]/g, " ").slice(0, 150) + " `";
+          const names = [];
+          const parts = [];
+
+          for (const repo of repos) {
+            const head = repo.defaultBranchRef?.target;
+            const oid = head?.oid ?? "";
+            const before = old?.[repo.name];
+            next[repo.name] = oid;
+            if (!old || skip.has(repo.name) || before === oid) continue;
+            if (before === undefined) {
+              names.unshift(`NEW REPO ${repo.name}`);
+              parts.unshift(`### New repo: [${repo.name}](${repo.url})\n${safe(repo.description || "No description")}`);
+              continue;
+            }
+            if (!oid) continue;
+            const history = head.history.nodes;
+            const at = history.findIndex((c) => c.oid === before);
+            const fresh = at < 0 ? history : history.slice(0, at);
+            const lines = fresh.slice(0, 8).map((c) => `- [${c.oid.slice(0, 7)}](${repo.url}/commit/${c.oid}) ${safe(c.messageHeadline)}`);
+            if (at < 0 || fresh.length > 8) lines.push(`- [See all commits](${repo.url}/commits)`);
+            names.push(repo.name);
+            parts.push(`### [${repo.name}](${repo.url})\n${lines.join("\n")}`);
+          }
+
+          let title, body;
+          if (!old) {
+            title = "Anthropic alerts are on";
+            body = `Watching ${repos.length} public repos. If this reached your phone as a notification, it works.`;
+          } else if (parts.length) {
+            title = `Anthropic: ${names.slice(0, 4).join(", ")}${names.length > 4 ? ` +${names.length - 4} more` : ""}`;
+            body = parts.join("\n\n").slice(0, 60000);
+          }
+
+          // Alert first, save second: a failure in between repeats an alert, never loses one.
+          if (title) await call(`${API}/repos/${REPO}/issues`, "POST", { title, body: `@${OWNER}\n\n${body}` });
+          if (!old || JSON.stringify(old) !== JSON.stringify(next)) {
+            await call(STATE, "PUT", {
+              message: "Update state",
+              content: Buffer.from(JSON.stringify(next, null, 1)).toString("base64"),
+              ...(saved && { sha: saved.sha }),
+            });
+          }
+          console.log(title ?? "Nothing new");
+          SCRIPT
+          node "$RUNNER_TEMP/check.mjs"
